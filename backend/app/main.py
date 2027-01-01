@@ -4,6 +4,7 @@ from typing import Optional
 from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
+from app.security import SecurityMiddleware
 from pydantic import BaseModel, EmailStr
 from dotenv import load_dotenv
 from pypdf import PdfReader
@@ -16,6 +17,7 @@ DB_PATH = os.getenv("DATABASE_PATH", "careerpilot.db")
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if x.strip()]
 
 app = FastAPI(title="CareerPilot AI API", version="1.0.0", description="Career preparation MVP API")
+app.add_middleware(SecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
