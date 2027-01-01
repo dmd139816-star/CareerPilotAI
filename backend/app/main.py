@@ -4,11 +4,14 @@ from typing import Optional
 from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File, Header
 from fastapi.middleware.cors import CORSMiddleware
+from app.security import SecurityMiddleware
 from pydantic import BaseModel, EmailStr
 from dotenv import load_dotenv
 from pypdf import PdfReader
 from docx import Document
 import io
+import smtplib
+from email.message import EmailMessage
 
 load_dotenv()
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-only-change-me")
@@ -16,6 +19,7 @@ DB_PATH = os.getenv("DATABASE_PATH", "careerpilot.db")
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if x.strip()]
 
 app = FastAPI(title="CareerPilot AI API", version="1.0.0", description="Career preparation MVP API")
+app.add_middleware(SecurityMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -38,6 +42,14 @@ def init_db():
         email TEXT UNIQUE NOT NULL,
         password_hash TEXT NOT NULL,
         created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at INTEGER NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY(user_id) REFERENCES users(id)
     );
     CREATE TABLE IF NOT EXISTS analyses (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -159,6 +171,88 @@ def login(body: LoginBody):
     if not user or not verify_password(body.password, user["password_hash"]):
         raise HTTPException(401, "Email or password is incorrect.")
     return {"token": make_token(user["id"], user["email"]), "user": {"id": user["id"], "name": user["name"], "email": user["email"]}}
+
+
+class ForgotPasswordBody(BaseModel):
+    email: EmailStr
+
+class ResetPasswordBody(BaseModel):
+    token: str
+    new_password: str
+
+def send_reset_email(to_email: str, reset_url: str):
+    host = os.getenv("SMTP_HOST")
+    username = os.getenv("SMTP_USERNAME")
+    password = os.getenv("SMTP_PASSWORD")
+    sender = os.getenv("SMTP_FROM") or username
+    port = int(os.getenv("SMTP_PORT", "587"))
+    if not all([host, username, password, sender]):
+        raise HTTPException(503, "Password reset email is not configured yet. Please contact the site administrator.")
+    msg = EmailMessage()
+    msg["Subject"] = "Reset your CareerPilot AI password"
+    msg["From"] = sender
+    msg["To"] = to_email
+    msg.set_content(f"""We received a request to reset your CareerPilot AI password.
+
+Use this secure link within 30 minutes:
+{reset_url}
+
+If you did not request this, you can ignore this email.
+""")
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=15) as server:
+                server.login(username, password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as server:
+                server.starttls()
+                server.login(username, password)
+                server.send_message(msg)
+    except Exception:
+        raise HTTPException(503, "Could not send the reset email. Please try again later.")
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(body: ForgotPasswordBody):
+    conn = db()
+    user = conn.execute("SELECT id,email FROM users WHERE email=?", (body.email.lower(),)).fetchone()
+    if user:
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+        expires_at = int(time.time()) + 1800
+        conn.execute("UPDATE password_reset_tokens SET used=1 WHERE user_id=? AND used=0", (user["id"],))
+        conn.execute("INSERT INTO password_reset_tokens(user_id,token_hash,expires_at) VALUES(?,?,?)",
+                     (user["id"], token_hash, expires_at))
+        conn.commit()
+        base_url = os.getenv("FRONTEND_URL", "https://career-pilot-ai-sooty.vercel.app").rstrip("/")
+        try:
+            send_reset_email(user["email"], f"{base_url}/?reset_token={raw_token}")
+        except Exception:
+            conn.execute("UPDATE password_reset_tokens SET used=1 WHERE token_hash=?", (token_hash,))
+            conn.commit()
+            conn.close()
+            raise
+    conn.close()
+    return {"message": "If an account exists for that email, a password reset link has been sent."}
+
+@app.post("/api/auth/reset-password")
+def reset_password(body: ResetPasswordBody):
+    if len(body.new_password) < 8:
+        raise HTTPException(400, "Password must be at least 8 characters.")
+    if len(body.token) < 30:
+        raise HTTPException(400, "Invalid or expired reset link.")
+    token_hash = hashlib.sha256(body.token.encode()).hexdigest()
+    conn = db()
+    row = conn.execute("SELECT id,user_id FROM password_reset_tokens WHERE token_hash=? AND used=0 AND expires_at>?",
+                       (token_hash, int(time.time()))).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(400, "Invalid or expired reset link. Please request a new one.")
+    conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(body.new_password), row["user_id"]))
+    conn.execute("UPDATE password_reset_tokens SET used=1 WHERE user_id=?", (row["user_id"],))
+    conn.commit()
+    conn.close()
+    return {"message": "Password updated successfully. Please sign in."}
 
 @app.get("/api/me")
 def me(user=Depends(current_user)):
